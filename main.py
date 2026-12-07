@@ -1,11 +1,24 @@
 import math
 import sys
+import threading
+import time
 
-from PySide6.QtCore import QDateTime, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QDateTime, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
+    QVBoxLayout, QWidget,
 )
+
+from briefing import build_briefing
+from voice import make_speech
+from weather import get_weather
+
+# ---- settings ----
+GREET_ON_START = True          # speak the briefing when the app opens
+GREET_MAX_WAIT_SECONDS = 8     # speak anyway if weather is slower than this
+WEATHER_REFRESH_MINUTES = 30
 
 # ---- colours: change the look of the whole app here ----
 BG_TOP = "#0f1013"
@@ -22,6 +35,25 @@ def make_label(text, size, color, spacing=0, family="Segoe UI"):
     label.setFont(font)
     label.setStyleSheet(f"color: {color};")
     return label
+
+
+def make_card():
+    card = QFrame()
+    card.setObjectName("card")
+    card.setStyleSheet(
+        "QFrame#card { background: rgba(255, 255, 255, 10);"
+        " border: 1px solid rgba(255, 255, 255, 30); border-radius: 12px; }"
+    )
+    layout = QVBoxLayout(card)
+    layout.setContentsMargins(20, 16, 20, 16)
+    layout.setSpacing(6)
+    return card, layout
+
+
+class Signals(QObject):
+    """Lets background threads send results back to the window safely."""
+    weather_ready = Signal(object)
+    speech_ready = Signal(str)
 
 
 class AnalogClock(QWidget):
@@ -48,17 +80,14 @@ class AnalogClock(QWidget):
         painter.translate(self.width() / 2, self.height() / 2)
         painter.scale(side / 400, side / 400)
 
-        # watch face with a thin outer ring
         painter.setPen(QPen(QColor(255, 255, 255, 70), 2))
         painter.setBrush(QColor("#14161a"))
         painter.drawEllipse(QPointF(0, 0), 180, 180)
 
-        # faint inner ring
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
         painter.drawEllipse(QPointF(0, 0), 148, 148)
 
-        # 60 ticks: bold every 5th, faint for the rest
         for i in range(60):
             painter.save()
             painter.rotate(i * 6)
@@ -70,7 +99,6 @@ class AnalogClock(QWidget):
                 painter.drawLine(0, -168, 0, -162)
             painter.restore()
 
-        # numbers 1 to 12
         painter.setFont(QFont("Segoe UI Light", 16))
         painter.setPen(QColor(MUTED))
         for n in range(1, 13):
@@ -83,7 +111,6 @@ class AnalogClock(QWidget):
                 str(n),
             )
 
-        # hands
         t = QDateTime.currentDateTime().time()
         hour_angle = ((t.hour() % 12) + t.minute() / 60) * 30
         minute_angle = (t.minute() + t.second() / 60) * 6
@@ -92,7 +119,6 @@ class AnalogClock(QWidget):
         self.draw_hand(painter, minute_angle, 104, 3, TEXT)
         self.draw_hand(painter, second_angle, 142, 1.5, ACCENT)
 
-        # centre dot
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(ACCENT))
         painter.drawEllipse(QPointF(0, 0), 5, 5)
@@ -102,11 +128,24 @@ class VarisWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("V.A.R.I.S.")
-        self.resize(1000, 600)
+        self.resize(1000, 640)
+
+        self.weather = None
+        self.greeted = False
+        self.signals = Signals()
+        self.signals.weather_ready.connect(self.on_weather)
+        self.signals.speech_ready.connect(self.on_speech)
+
+        # audio player
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.audio.setVolume(0.9)
+        self.player.setAudioOutput(self.audio)
+        self.player.mediaStatusChanged.connect(self.on_media_status)
+        self.player.errorOccurred.connect(self.on_player_error)
 
         self.analog = AnalogClock()
 
-        # header: name on the left, status on the right
         header = QHBoxLayout()
         header.addWidget(make_label("V.A.R.I.S.", 13, MUTED, spacing=6))
         header.addStretch()
@@ -116,13 +155,17 @@ class VarisWindow(QWidget):
         self.clock = make_label("", 40, TEXT, family="Segoe UI Light")
         self.date = make_label("", 13, MUTED)
 
-        # a simple translucent card holding the day-progress bar
-        card = QFrame()
-        card.setObjectName("card")
-        card.setStyleSheet(
-            "QFrame#card { background: rgba(255, 255, 255, 10);"
-            " border: 1px solid rgba(255, 255, 255, 30); border-radius: 12px; }"
-        )
+        # weather card
+        weather_card, weather_layout = make_card()
+        self.weather_title = make_label("WEATHER", 9, MUTED, spacing=3)
+        self.weather_main = make_label("Loading...", 15, TEXT)
+        self.weather_sub = make_label("", 11, MUTED)
+        weather_layout.addWidget(self.weather_title)
+        weather_layout.addWidget(self.weather_main)
+        weather_layout.addWidget(self.weather_sub)
+
+        # day progress card
+        progress_card, progress_layout = make_card()
         self.progress_label = make_label("", 9, MUTED, spacing=3)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -133,10 +176,21 @@ class VarisWindow(QWidget):
             " border-radius: 2px; }"
             f"QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}"
         )
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(20, 16, 20, 16)
-        card_layout.addWidget(self.progress_label)
-        card_layout.addWidget(self.progress)
+        progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.progress)
+
+        # brief button
+        self.brief_button = QPushButton("BRIEF ME")
+        button_font = QFont("Segoe UI", 10)
+        button_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 4)
+        self.brief_button.setFont(button_font)
+        self.brief_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.brief_button.setStyleSheet(
+            f"QPushButton {{ color: {ACCENT}; background: transparent;"
+            f" border: 1px solid {ACCENT}; border-radius: 10px; padding: 10px; }}"
+            "QPushButton:hover { background: rgba(127, 214, 230, 30); }"
+        )
+        self.brief_button.clicked.connect(self.speak_briefing)
 
         right = QVBoxLayout()
         right.addLayout(header)
@@ -144,8 +198,11 @@ class VarisWindow(QWidget):
         right.addWidget(self.greeting)
         right.addWidget(self.clock)
         right.addWidget(self.date)
-        right.addSpacing(24)
-        right.addWidget(card)
+        right.addSpacing(20)
+        right.addWidget(weather_card)
+        right.addWidget(progress_card)
+        right.addSpacing(8)
+        right.addWidget(self.brief_button)
         right.addStretch()
 
         layout = QHBoxLayout(self)
@@ -158,6 +215,14 @@ class VarisWindow(QWidget):
         self.timer.timeout.connect(self.update_time)
         self.timer.start(1000)
         self.update_time()
+
+        self.weather_timer = QTimer(self)
+        self.weather_timer.timeout.connect(self.refresh_weather)
+        self.weather_timer.start(WEATHER_REFRESH_MINUTES * 60 * 1000)
+        self.refresh_weather()
+
+        # if weather is slow, greet anyway after a few seconds
+        QTimer.singleShot(GREET_MAX_WAIT_SECONDS * 1000, self.greet_once)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -183,6 +248,69 @@ class VarisWindow(QWidget):
         percent = int(seconds_today / 86400 * 100)
         self.progress.setValue(percent)
         self.progress_label.setText(f"TODAY  {percent}%")
+
+    # ---- weather: runs in a background thread so the window never freezes ----
+    def refresh_weather(self):
+        def work():
+            try:
+                data = get_weather()
+            except Exception as error:
+                print("Weather error:", error)
+                data = None
+            self.signals.weather_ready.emit(data)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_weather(self, data):
+        if data:
+            self.weather = data
+            self.weather_title.setText(f"WEATHER  ·  {data['city'].upper()}")
+            self.weather_main.setText(f"{data['temp']}°C  ·  {data['condition']}")
+            self.weather_sub.setText(f"High {data['high']}°   Low {data['low']}°")
+        elif self.weather is None:
+            self.weather_main.setText("Weather unavailable")
+
+        self.greet_once()
+
+    # ---- automatic greeting: happens only once per app start ----
+    def greet_once(self):
+        if self.greeted:
+            return
+        self.greeted = True
+        print("Startup greeting: starting")
+        if GREET_ON_START:
+            self.speak_briefing()
+
+    # ---- voice: also in a background thread, with retries ----
+    def speak_briefing(self):
+        text = build_briefing(self.weather)
+
+        def work():
+            for attempt in range(1, 4):
+                try:
+                    path = make_speech(text)
+                    self.signals.speech_ready.emit(path)
+                    return
+                except Exception as error:
+                    print(f"Voice error (try {attempt} of 3):", error)
+                    time.sleep(3)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_speech(self, path):
+        print("Playing:", path)
+        self.player.stop()
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+
+    def on_media_status(self, status):
+        # make sure playback starts once the file is loaded
+        if (status == QMediaPlayer.MediaStatus.LoadedMedia
+                and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+            self.player.play()
+
+    def on_player_error(self, error, message):
+        print("Player error:", message)
 
 
 app = QApplication(sys.argv)
