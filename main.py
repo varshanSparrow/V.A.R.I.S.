@@ -7,11 +7,13 @@ from PySide6.QtCore import QDateTime, QObject, QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton,
-    QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
+import db
 from briefing import build_briefing
+from tasks_panel import TasksPanel
+from theme import ACCENT, BG_BOTTOM, BG_TOP, MUTED, TEXT, make_card, make_label
 from voice import make_speech
 from weather import get_weather
 
@@ -19,35 +21,6 @@ from weather import get_weather
 GREET_ON_START = True          # speak the briefing when the app opens
 GREET_MAX_WAIT_SECONDS = 8     # speak anyway if weather is slower than this
 WEATHER_REFRESH_MINUTES = 30
-
-# ---- colours: change the look of the whole app here ----
-BG_TOP = "#0f1013"
-BG_BOTTOM = "#1b1d22"
-TEXT = "#e8eaed"
-MUTED = "#8b919a"
-ACCENT = "#7fd6e6"
-
-
-def make_label(text, size, color, spacing=0, family="Segoe UI"):
-    label = QLabel(text)
-    font = QFont(family, size)
-    font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)
-    label.setFont(font)
-    label.setStyleSheet(f"color: {color};")
-    return label
-
-
-def make_card():
-    card = QFrame()
-    card.setObjectName("card")
-    card.setStyleSheet(
-        "QFrame#card { background: rgba(255, 255, 255, 10);"
-        " border: 1px solid rgba(255, 255, 255, 30); border-radius: 12px; }"
-    )
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(20, 16, 20, 16)
-    layout.setSpacing(6)
-    return card, layout
 
 
 class Signals(QObject):
@@ -128,7 +101,7 @@ class VarisWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("V.A.R.I.S.")
-        self.resize(1000, 640)
+        self.resize(1100, 720)
 
         self.weather = None
         self.greeted = False
@@ -145,6 +118,7 @@ class VarisWindow(QWidget):
         self.player.errorOccurred.connect(self.on_player_error)
 
         self.analog = AnalogClock()
+        self.tasks_panel = TasksPanel()
 
         header = QHBoxLayout()
         header.addWidget(make_label("V.A.R.I.S.", 13, MUTED, spacing=6))
@@ -192,24 +166,30 @@ class VarisWindow(QWidget):
         )
         self.brief_button.clicked.connect(self.speak_briefing)
 
+        # left column: analog clock, weather, day progress
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        left.addWidget(self.analog, 1)
+        left.addWidget(weather_card)
+        left.addWidget(progress_card)
+
+        # right column: header, digital clock, tasks, brief button
         right = QVBoxLayout()
         right.addLayout(header)
-        right.addStretch()
+        right.addSpacing(10)
         right.addWidget(self.greeting)
         right.addWidget(self.clock)
         right.addWidget(self.date)
-        right.addSpacing(20)
-        right.addWidget(weather_card)
-        right.addWidget(progress_card)
+        right.addSpacing(14)
+        right.addWidget(self.tasks_panel, 1)
         right.addSpacing(8)
         right.addWidget(self.brief_button)
-        right.addStretch()
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(40, 30, 40, 30)
         layout.setSpacing(40)
-        layout.addWidget(self.analog, 1)
-        layout.addLayout(right, 1)
+        layout.addLayout(left, 4)
+        layout.addLayout(right, 5)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_time)
@@ -283,7 +263,7 @@ class VarisWindow(QWidget):
 
     # ---- voice: also in a background thread, with retries ----
     def speak_briefing(self):
-        text = build_briefing(self.weather)
+        text = build_briefing(self.weather, db.pending_tasks())
 
         def work():
             for attempt in range(1, 4):
@@ -313,6 +293,7 @@ class VarisWindow(QWidget):
         print("Player error:", message)
 
 
+db.init_db()
 app = QApplication(sys.argv)
 window = VarisWindow()
 window.show()

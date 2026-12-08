@@ -1,7 +1,7 @@
 from datetime import datetime
 
 
-def build_briefing(weather):
+def build_briefing(weather, tasks):
     """Build the sentence V.A.R.I.S. speaks. weather can be None."""
     now = datetime.now()
 
@@ -14,7 +14,7 @@ def build_briefing(weather):
 
     day_text = f"{now:%A}, {now.day} {now:%B}"
     time_text = now.strftime("%I:%M %p").lstrip("0")
-    text = f"{greeting}. Today is {day_text}. The time is {time_text}."
+    text = f"{greeting}. V.A.R.I.S. online. Today is {day_text}. The time is {time_text}."
 
     if weather:
         text += (
@@ -23,4 +23,17 @@ def build_briefing(weather):
         )
     else:
         text += " I could not reach the weather service."
+
+    if tasks:
+        today = now.date().isoformat()
+        count = len(tasks)
+        overdue = sum(1 for task in tasks if task["due_date"] < today)
+        text += f" You have {count} pending {'task' if count == 1 else 'tasks'}."
+        if overdue:
+            text += f" {overdue} overdue."
+        text += " Starting with: " + ", ".join(task["title"] for task in tasks[:3]) + "."
+        if count > 3:
+            text += f" And {count - 3} more."
+    else:
+        text += " You have no pending tasks."
     return text
