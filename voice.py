@@ -3,7 +3,6 @@ import hashlib
 import time
 from pathlib import Path
 
-import edge_tts
 
 VOICE = "en-GB-RyanNeural"   # use the voice you picked
 RATE = "-5%"
@@ -13,6 +12,7 @@ CACHE_DIR = Path(__file__).parent / "cache"
 
 def _synthesize(text, path):
     """Ask the voice service for speech and save it to path."""
+    import edge_tts
     temp = path.with_suffix(".tmp")
     speech = edge_tts.Communicate(text, VOICE, rate=RATE, pitch=PITCH)
     asyncio.run(speech.save(str(temp)))

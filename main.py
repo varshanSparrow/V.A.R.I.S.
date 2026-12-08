@@ -4,15 +4,19 @@ import threading
 import time
 from pathlib import Path
 
+START = time.perf_counter()
+
 # When started at login (pythonw) there is no console, so save messages to a log file.
 if sys.stdout is None:
     log_file = open(Path(__file__).parent / "varis.log", "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = log_file
 
+print(time.strftime("%H:%M:%S"), "process started")
+
 from PySide6.QtCore import (
     QDateTime, QDir, QLockFile, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal,
 )
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QProgressBar, QPushButton, QVBoxLayout, QWidget,
@@ -21,7 +25,11 @@ from PySide6.QtWidgets import (
 import db
 from briefing import INTROS, build_details, current_intro
 from tasks_panel import TasksPanel
-from theme import ACCENT, BG_BOTTOM, BG_TOP, MUTED, TEXT, make_card, make_label
+from theme import (
+    ACCENT, BUTTON_BG, BUTTON_HOVER, CLOCK_FACE, CLOCK_RIM, CLOCK_RING, CLOCK_TICK,
+    DISPLAY, MUTED, SANS, TEXT, TRACK, make_card, make_label, make_pill,
+    paint_background,
+)
 from voice import get_cached_speech, make_speech
 from weather import get_weather
 
@@ -51,7 +59,7 @@ class Signals(QObject):
 class AnalogClock(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(340, 340)
+        self.setMinimumSize(300, 300)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
         self.timer.start(1000)
@@ -72,14 +80,17 @@ class AnalogClock(QWidget):
         painter.translate(self.width() / 2, self.height() / 2)
         painter.scale(side / 400, side / 400)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 70), 2))
-        painter.setBrush(QColor("#14161a"))
+        # watch face
+        painter.setPen(QPen(QColor(*CLOCK_RIM), 2))
+        painter.setBrush(QColor(*CLOCK_FACE))
         painter.drawEllipse(QPointF(0, 0), 180, 180)
 
+        # faint inner ring
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 18), 1))
+        painter.setPen(QPen(QColor(*CLOCK_RING), 2))
         painter.drawEllipse(QPointF(0, 0), 148, 148)
 
+        # 60 ticks: bold every 5th
         for i in range(60):
             painter.save()
             painter.rotate(i * 6)
@@ -87,11 +98,12 @@ class AnalogClock(QWidget):
                 painter.setPen(QPen(QColor(TEXT), 3))
                 painter.drawLine(0, -168, 0, -150)
             else:
-                painter.setPen(QPen(QColor(255, 255, 255, 45), 1))
+                painter.setPen(QPen(QColor(*CLOCK_TICK), 1))
                 painter.drawLine(0, -168, 0, -162)
             painter.restore()
 
-        painter.setFont(QFont("Segoe UI Light", 16))
+        # numbers 1 to 12
+        painter.setFont(QFont(SANS, 15))
         painter.setPen(QColor(MUTED))
         for n in range(1, 13):
             angle = math.radians(n * 30)
@@ -103,6 +115,7 @@ class AnalogClock(QWidget):
                 str(n),
             )
 
+        # hands
         t = QDateTime.currentDateTime().time()
         hour_angle = ((t.hour() % 12) + t.minute() / 60) * 30
         minute_angle = (t.minute() + t.second() / 60) * 6
@@ -111,6 +124,7 @@ class AnalogClock(QWidget):
         self.draw_hand(painter, minute_angle, 104, 3, TEXT)
         self.draw_hand(painter, second_angle, 142, 1.5, ACCENT)
 
+        # centre dot
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(ACCENT))
         painter.drawEllipse(QPointF(0, 0), 5, 5)
@@ -119,8 +133,9 @@ class AnalogClock(QWidget):
 class VarisWindow(QWidget):
     def __init__(self):
         super().__init__()
+        self.background = None     # the pre-drawn background picture (see resizeEvent)
         self.setWindowTitle("V.A.R.I.S.")
-        self.resize(1100, 720)
+        self.resize(1120, 740)
 
         self.weather = None
         self.briefing_busy = False
@@ -141,75 +156,84 @@ class VarisWindow(QWidget):
         self.analog = AnalogClock()
         self.tasks_panel = TasksPanel()
 
-        header = QHBoxLayout()
-        header.addWidget(make_label("V.A.R.I.S.", 13, MUTED, spacing=6))
-        header.addStretch()
-        header.addWidget(make_label("● ONLINE", 9, ACCENT, spacing=3))
+        # ---- left: watch card with the digital time under it ----
+        watch_card, watch_layout = make_card()
+        watch_layout.setContentsMargins(24, 24, 24, 20)
+        watch_layout.setSpacing(8)
+        self.clock = make_label("", 24, TEXT, family=DISPLAY)
+        self.clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        watch_layout.addWidget(self.analog, 1)
+        watch_layout.addWidget(self.clock)
 
-        self.greeting = make_label("", 11, MUTED, spacing=5)
-        self.clock = make_label("", 40, TEXT, family="Segoe UI Light")
+        # ---- right: header ----
+        header = QHBoxLayout()
+        header.addWidget(make_label("V.A.R.I.S.", 12, TEXT, spacing=5, bold=True))
+        header.addStretch()
+        header.addWidget(make_pill(f"<span style='color:{ACCENT}'>●</span>&nbsp; Online"))
+
+        self.greeting = make_label("", 30, TEXT, family=DISPLAY)
         self.date = make_label("", 13, MUTED)
 
         # weather card
         weather_card, weather_layout = make_card()
-        self.weather_title = make_label("WEATHER", 9, MUTED, spacing=3)
-        self.weather_main = make_label("Loading...", 15, TEXT)
-        self.weather_sub = make_label("", 11, MUTED)
+        self.weather_title = make_label("WEATHER", 8, MUTED, spacing=2)
+        self.weather_main = make_label("--", 26, TEXT, family=DISPLAY)
+        self.weather_sub = make_label("Loading...", 10, MUTED)
         weather_layout.addWidget(self.weather_title)
         weather_layout.addWidget(self.weather_main)
         weather_layout.addWidget(self.weather_sub)
 
         # day progress card
         progress_card, progress_layout = make_card()
-        self.progress_label = make_label("", 9, MUTED, spacing=3)
+        self.progress_label = make_label("TODAY", 8, MUTED, spacing=2)
+        self.progress_value = make_label("0%", 26, TEXT, family=DISPLAY)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(4)
+        self.progress.setFixedHeight(6)
         self.progress.setStyleSheet(
-            "QProgressBar { background: rgba(255, 255, 255, 25); border: none;"
-            " border-radius: 2px; }"
-            f"QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}"
+            f"QProgressBar {{ background: {TRACK}; border: none; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background: {BUTTON_BG}; border-radius: 3px; }}"
         )
         progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.progress_value)
+        progress_layout.addSpacing(4)
         progress_layout.addWidget(self.progress)
 
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(14)
+        cards_row.addWidget(weather_card, 1)
+        cards_row.addWidget(progress_card, 1)
+
         # brief button
-        self.brief_button = QPushButton("BRIEF ME")
-        button_font = QFont("Segoe UI", 10)
-        button_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 4)
+        self.brief_button = QPushButton("Brief me")
+        button_font = QFont(SANS, 10)
+        button_font.setBold(True)
         self.brief_button.setFont(button_font)
         self.brief_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.brief_button.setStyleSheet(
-            f"QPushButton {{ color: {ACCENT}; background: transparent;"
-            f" border: 1px solid {ACCENT}; border-radius: 10px; padding: 10px; }}"
-            "QPushButton:hover { background: rgba(127, 214, 230, 30); }"
+            f"QPushButton {{ color: white; background: {BUTTON_BG}; border: none;"
+            " border-radius: 12px; padding: 13px; }"
+            f"QPushButton:hover {{ background: {BUTTON_HOVER}; }}"
         )
         self.brief_button.clicked.connect(self.start_greeting)
 
-        # left column: analog clock, weather, day progress
-        left = QVBoxLayout()
-        left.setSpacing(12)
-        left.addWidget(self.analog, 1)
-        left.addWidget(weather_card)
-        left.addWidget(progress_card)
-
-        # right column: header, digital clock, tasks, brief button
         right = QVBoxLayout()
         right.addLayout(header)
-        right.addSpacing(10)
+        right.addSpacing(20)
         right.addWidget(self.greeting)
-        right.addWidget(self.clock)
         right.addWidget(self.date)
+        right.addSpacing(16)
+        right.addLayout(cards_row)
         right.addSpacing(14)
         right.addWidget(self.tasks_panel, 1)
-        right.addSpacing(8)
+        right.addSpacing(12)
         right.addWidget(self.brief_button)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(40, 30, 40, 30)
-        layout.setSpacing(40)
-        layout.addLayout(left, 4)
+        layout.setContentsMargins(36, 28, 36, 28)
+        layout.setSpacing(28)
+        layout.addWidget(watch_card, 4)
         layout.addLayout(right, 5)
 
         self.timer = QTimer(self)
@@ -228,12 +252,20 @@ class VarisWindow(QWidget):
         else:
             QTimer.singleShot(200, self.refresh_weather)
 
+    # ---- background: drawn once per window size, then just copied to the screen ----
+    def resizeEvent(self, event):
+        ratio = self.devicePixelRatioF()
+        self.background = QPixmap(int(self.width() * ratio), int(self.height() * ratio))
+        self.background.setDevicePixelRatio(ratio)
+        painter = QPainter(self.background)
+        paint_background(painter, self.width(), self.height())
+        painter.end()
+        super().resizeEvent(event)
+
     def paintEvent(self, event):
-        painter = QPainter(self)
-        gradient = QLinearGradient(0, 0, 0, self.height())
-        gradient.setColorAt(0, QColor(BG_TOP))
-        gradient.setColorAt(1, QColor(BG_BOTTOM))
-        painter.fillRect(self.rect(), gradient)
+        if self.background is not None:
+            painter = QPainter(self)
+            painter.drawPixmap(0, 0, self.background)
 
     def update_time(self):
         now = QDateTime.currentDateTime()
@@ -242,16 +274,16 @@ class VarisWindow(QWidget):
         self.date.setText(now.toString("dddd, d MMMM yyyy"))
 
         if t.hour() < 12:
-            self.greeting.setText("GOOD MORNING")
+            self.greeting.setText("Good morning")
         elif t.hour() < 17:
-            self.greeting.setText("GOOD AFTERNOON")
+            self.greeting.setText("Good afternoon")
         else:
-            self.greeting.setText("GOOD EVENING")
+            self.greeting.setText("Good evening")
 
         seconds_today = t.hour() * 3600 + t.minute() * 60 + t.second()
         percent = int(seconds_today / 86400 * 100)
         self.progress.setValue(percent)
-        self.progress_label.setText(f"TODAY  {percent}%")
+        self.progress_value.setText(f"{percent}%")
 
     # ---- weather ----
     def refresh_weather(self):
@@ -265,10 +297,12 @@ class VarisWindow(QWidget):
         if data:
             self.weather = data
             self.weather_title.setText(f"WEATHER  ·  {data['city'].upper()}")
-            self.weather_main.setText(f"{data['temp']}°C  ·  {data['condition']}")
-            self.weather_sub.setText(f"High {data['high']}°   Low {data['low']}°")
+            self.weather_main.setText(f"{data['temp']}°C")
+            self.weather_sub.setText(
+                f"{data['condition'].capitalize()}  ·  H {data['high']}°  L {data['low']}°"
+            )
         elif self.weather is None:
-            self.weather_main.setText("Weather unavailable")
+            self.weather_sub.setText("Weather unavailable")
 
     # ---- the briefing: intro plays instantly, the rest is prepared in parallel ----
     def start_greeting(self):
@@ -345,4 +379,5 @@ if not lock.tryLock(100):
 app = QApplication(sys.argv)
 window = VarisWindow()
 window.show()
+print(f"{time.strftime('%H:%M:%S')} window shown after {time.perf_counter() - START:.1f}s")
 sys.exit(app.exec())

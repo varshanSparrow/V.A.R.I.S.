@@ -8,18 +8,21 @@ from PySide6.QtWidgets import (
 )
 
 import db
-from theme import ACCENT, CARD_STYLE, MUTED, TEXT, WARN, make_label
+from theme import (
+    ACCENT, BORDER_STRONG, BUTTON_BG, BUTTON_HOVER, CARD_STYLE, HOVER, INPUT_BG,
+    INPUT_BORDER, MUTED, SANS, TEXT, WARN, make_label,
+)
 
 
 def make_icon_button(text, tooltip):
     button = QPushButton(text)
     button.setToolTip(tooltip)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedSize(26, 26)
+    button.setFixedSize(28, 28)
     button.setStyleSheet(
         f"QPushButton {{ color: {MUTED}; background: transparent; border: none;"
-        " border-radius: 6px; }"
-        "QPushButton:hover { background: rgba(255, 255, 255, 25); color: white; }"
+        " border-radius: 8px; }"
+        f"QPushButton:hover {{ background: {HOVER}; color: {TEXT}; }}"
     )
     return button
 
@@ -32,31 +35,32 @@ class TasksPanel(QFrame):
         self.setMinimumHeight(240)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
 
-        self.title = make_label("TASKS", 9, MUTED, spacing=3)
+        self.title = make_label("TASKS", 8, MUTED, spacing=2)
         layout.addWidget(self.title)
 
         # input row: text box + add button
         input_row = QHBoxLayout()
+        input_row.setSpacing(8)
         self.input = QLineEdit()
         self.input.setPlaceholderText("Add a task and press Enter")
         self.input.setStyleSheet(
-            f"QLineEdit {{ color: {TEXT}; background: rgba(255, 255, 255, 12);"
-            " border: 1px solid rgba(255, 255, 255, 35); border-radius: 8px;"
-            " padding: 8px 10px; font-size: 13px; }"
+            f"QLineEdit {{ color: {TEXT}; background: {INPUT_BG};"
+            f" border: 1px solid {INPUT_BORDER};"
+            " border-radius: 10px; padding: 9px 12px; font-size: 13px; }"
             f"QLineEdit:focus {{ border: 1px solid {ACCENT}; }}"
         )
         self.input.returnPressed.connect(self.add_task)
 
         add_button = QPushButton("+")
         add_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        add_button.setFixedSize(36, 34)
+        add_button.setFixedSize(38, 38)
         add_button.setStyleSheet(
-            f"QPushButton {{ color: {ACCENT}; background: transparent;"
-            f" border: 1px solid {ACCENT}; border-radius: 8px; font-size: 16px; }}"
-            "QPushButton:hover { background: rgba(127, 214, 230, 30); }"
+            f"QPushButton {{ color: white; background: {BUTTON_BG}; border: none;"
+            " border-radius: 10px; font-size: 18px; }"
+            f"QPushButton:hover {{ background: {BUTTON_HOVER}; }}"
         )
         add_button.clicked.connect(self.add_task)
 
@@ -72,7 +76,7 @@ class TasksPanel(QFrame):
             "QScrollArea { background: transparent; border: none; }"
             "QScrollArea > QWidget > QWidget { background: transparent; }"
             "QScrollBar:vertical { background: transparent; width: 6px; }"
-            "QScrollBar::handle:vertical { background: rgba(255, 255, 255, 50);"
+            "QScrollBar::handle:vertical { background: rgba(0, 0, 0, 40);"
             " border-radius: 3px; min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
@@ -95,14 +99,14 @@ class TasksPanel(QFrame):
 
         check = QCheckBox(task["title"])
         check.setChecked(done)
-        font = QFont("Segoe UI", 11)
+        font = QFont(SANS, 11)
         font.setStrikeOut(done)
         check.setFont(font)
         check.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         check.setStyleSheet(
             f"QCheckBox {{ color: {MUTED if done else TEXT}; spacing: 10px; }}"
             "QCheckBox::indicator { width: 16px; height: 16px; border-radius: 5px;"
-            " border: 1px solid rgba(255, 255, 255, 90); background: transparent; }"
+            f" border: 1px solid {BORDER_STRONG}; background: transparent; }}"
             f"QCheckBox::indicator:checked {{ background: {ACCENT};"
             f" border: 1px solid {ACCENT}; }}"
         )

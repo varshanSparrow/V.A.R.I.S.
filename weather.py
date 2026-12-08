@@ -1,4 +1,4 @@
-import requests
+
 
 # Change these three lines to get the weather of another place
 LATITUDE = 30.8168
@@ -18,6 +18,7 @@ CODES = {
 
 
 def get_weather():
+    import requests
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": LATITUDE,
