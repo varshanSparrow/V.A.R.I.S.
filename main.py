@@ -2,8 +2,16 @@ import math
 import sys
 import threading
 import time
+from pathlib import Path
 
-from PySide6.QtCore import QDateTime, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal
+# When started at login (pythonw) there is no console, so save messages to a log file.
+if sys.stdout is None:
+    log_file = open(Path(__file__).parent / "varis.log", "a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = log_file
+
+from PySide6.QtCore import (
+    QDateTime, QDir, QLockFile, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal,
+)
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -11,16 +19,27 @@ from PySide6.QtWidgets import (
 )
 
 import db
-from briefing import build_briefing
+from briefing import INTROS, build_details, current_intro
 from tasks_panel import TasksPanel
 from theme import ACCENT, BG_BOTTOM, BG_TOP, MUTED, TEXT, make_card, make_label
-from voice import make_speech
+from voice import get_cached_speech, make_speech
 from weather import get_weather
 
 # ---- settings ----
 GREET_ON_START = True          # speak the briefing when the app opens
-GREET_MAX_WAIT_SECONDS = 8     # speak anyway if weather is slower than this
 WEATHER_REFRESH_MINUTES = 30
+
+
+def retry(action, name, tries=3, delay=3):
+    """Run action(). If it fails, wait and try again. Returns None if all tries fail."""
+    for attempt in range(1, tries + 1):
+        try:
+            return action()
+        except Exception as error:
+            print(f"{name} error (try {attempt} of {tries}):", error)
+            if attempt < tries:
+                time.sleep(delay)
+    return None
 
 
 class Signals(QObject):
@@ -104,7 +123,9 @@ class VarisWindow(QWidget):
         self.resize(1100, 720)
 
         self.weather = None
-        self.greeted = False
+        self.briefing_busy = False
+        self.queue = []            # audio files waiting to be played, in order
+        self.is_playing = False
         self.signals = Signals()
         self.signals.weather_ready.connect(self.on_weather)
         self.signals.speech_ready.connect(self.on_speech)
@@ -164,7 +185,7 @@ class VarisWindow(QWidget):
             f" border: 1px solid {ACCENT}; border-radius: 10px; padding: 10px; }}"
             "QPushButton:hover { background: rgba(127, 214, 230, 30); }"
         )
-        self.brief_button.clicked.connect(self.speak_briefing)
+        self.brief_button.clicked.connect(self.start_greeting)
 
         # left column: analog clock, weather, day progress
         left = QVBoxLayout()
@@ -196,13 +217,16 @@ class VarisWindow(QWidget):
         self.timer.start(1000)
         self.update_time()
 
+        # refresh the weather every 30 minutes
         self.weather_timer = QTimer(self)
         self.weather_timer.timeout.connect(self.refresh_weather)
         self.weather_timer.start(WEATHER_REFRESH_MINUTES * 60 * 1000)
-        self.refresh_weather()
 
-        # if weather is slow, greet anyway after a few seconds
-        QTimer.singleShot(GREET_MAX_WAIT_SECONDS * 1000, self.greet_once)
+        # start shortly after the window appears
+        if GREET_ON_START:
+            QTimer.singleShot(200, self.start_greeting)
+        else:
+            QTimer.singleShot(200, self.refresh_weather)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -229,14 +253,10 @@ class VarisWindow(QWidget):
         self.progress.setValue(percent)
         self.progress_label.setText(f"TODAY  {percent}%")
 
-    # ---- weather: runs in a background thread so the window never freezes ----
+    # ---- weather ----
     def refresh_weather(self):
         def work():
-            try:
-                data = get_weather()
-            except Exception as error:
-                print("Weather error:", error)
-                data = None
+            data = retry(get_weather, "Weather", tries=2, delay=2)
             self.signals.weather_ready.emit(data)
 
         threading.Thread(target=work, daemon=True).start()
@@ -250,50 +270,78 @@ class VarisWindow(QWidget):
         elif self.weather is None:
             self.weather_main.setText("Weather unavailable")
 
-        self.greet_once()
-
-    # ---- automatic greeting: happens only once per app start ----
-    def greet_once(self):
-        if self.greeted:
+    # ---- the briefing: intro plays instantly, the rest is prepared in parallel ----
+    def start_greeting(self):
+        if self.briefing_busy:
             return
-        self.greeted = True
-        print("Startup greeting: starting")
-        if GREET_ON_START:
-            self.speak_briefing()
-
-    # ---- voice: also in a background thread, with retries ----
-    def speak_briefing(self):
-        text = build_briefing(self.weather, db.pending_tasks())
+        self.briefing_busy = True
 
         def work():
-            for attempt in range(1, 4):
-                try:
-                    path = make_speech(text)
+            started = time.perf_counter()
+            try:
+                # 1) intro: a saved audio file, so no internet is needed
+                key, line = current_intro()
+                path = retry(lambda: get_cached_speech(key, line), "Intro")
+                if path:
                     self.signals.speech_ready.emit(path)
-                    return
-                except Exception as error:
-                    print(f"Voice error (try {attempt} of 3):", error)
-                    time.sleep(3)
+                print(f"Intro queued after {time.perf_counter() - started:.1f}s")
+
+                # 2) weather (this also updates the screen)
+                weather = retry(get_weather, "Weather", tries=2, delay=2)
+                self.signals.weather_ready.emit(weather)
+
+                # 3) date, time, weather and tasks, spoken after the intro
+                details = build_details(weather, db.pending_tasks())
+                path = retry(lambda: make_speech(details), "Voice")
+                if path:
+                    self.signals.speech_ready.emit(path)
+                print(f"Details queued after {time.perf_counter() - started:.1f}s")
+
+                # 4) save the other intro lines now, so they are instant next time
+                for other_key, other_line in INTROS.items():
+                    retry(lambda: get_cached_speech(other_key, other_line), "Cache", tries=1)
+            finally:
+                self.briefing_busy = False
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---- playing audio one file after another ----
     def on_speech(self, path):
+        self.queue.append(path)
+        self.play_next()
+
+    def play_next(self):
+        if self.is_playing or not self.queue:
+            return
+        self.is_playing = True
+        path = self.queue.pop(0)
         print("Playing:", path)
-        self.player.stop()
         self.player.setSource(QUrl.fromLocalFile(path))
         self.player.play()
 
     def on_media_status(self, status):
-        # make sure playback starts once the file is loaded
         if (status == QMediaPlayer.MediaStatus.LoadedMedia
                 and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
             self.player.play()
+        elif status in (QMediaPlayer.MediaStatus.EndOfMedia,
+                        QMediaPlayer.MediaStatus.InvalidMedia):
+            self.is_playing = False
+            self.play_next()
 
     def on_player_error(self, error, message):
         print("Player error:", message)
+        self.is_playing = False
+        self.play_next()
 
 
 db.init_db()
+
+# only one V.A.R.I.S. at a time (stops a second copy from speaking over the first)
+lock = QLockFile(QDir.temp().filePath("varis.lock"))
+if not lock.tryLock(100):
+    print("V.A.R.I.S. is already running.")
+    sys.exit(0)
+
 app = QApplication(sys.argv)
 window = VarisWindow()
 window.show()

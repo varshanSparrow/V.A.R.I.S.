@@ -1,20 +1,30 @@
 from datetime import datetime
 
+INTROS = {
+    "morning": "Good morning. V.A.R.I.S. online.",
+    "afternoon": "Good afternoon. V.A.R.I.S. online.",
+    "evening": "Good evening. V.A.R.I.S. online.",
+}
 
-def build_briefing(weather, tasks):
-    """Build the sentence V.A.R.I.S. speaks. weather can be None."""
-    now = datetime.now()
 
-    if now.hour < 12:
-        greeting = "Good morning"
-    elif now.hour < 17:
-        greeting = "Good afternoon"
+def current_intro():
+    """Return (key, sentence) for the current time of day."""
+    hour = datetime.now().hour
+    if hour < 12:
+        key = "morning"
+    elif hour < 17:
+        key = "afternoon"
     else:
-        greeting = "Good evening"
+        key = "evening"
+    return key, INTROS[key]
 
+
+def build_details(weather, tasks):
+    """The part spoken after the intro: date, time, weather, tasks."""
+    now = datetime.now()
     day_text = f"{now:%A}, {now.day} {now:%B}"
     time_text = now.strftime("%I:%M %p").lstrip("0")
-    text = f"{greeting}. V.A.R.I.S. online. Today is {day_text}. The time is {time_text}."
+    text = f"Today is {day_text}. The time is {time_text}."
 
     if weather:
         text += (
