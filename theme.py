@@ -165,3 +165,12 @@ def make_card():
     layout.setContentsMargins(20, 16, 20, 16)
     layout.setSpacing(4)
     return card, layout
+
+PAGE = P["page"]
+
+SECONDARY_BUTTON = (
+    f"QPushButton {{ color: {TEXT}; background: {INPUT_BG}; border: 1px solid {INPUT_BORDER};"
+    " border-radius: 10px; padding: 8px 10px; }"
+    f"QPushButton:hover {{ border: 1px solid {ACCENT}; }}"
+    f"QPushButton:disabled {{ color: {MUTED}; }}"
+)

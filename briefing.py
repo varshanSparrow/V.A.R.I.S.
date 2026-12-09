@@ -19,8 +19,8 @@ def current_intro():
     return key, INTROS[key]
 
 
-def build_details(weather, tasks):
-    """The part spoken after the intro: date, time, weather, tasks."""
+def build_details(weather, tasks, plan, workout_done):
+    """The part spoken after the intro: date, time, weather, workout, tasks."""
     now = datetime.now()
     day_text = f"{now:%A}, {now.day} {now:%B}"
     time_text = now.strftime("%I:%M %p").lstrip("0")
@@ -33,6 +33,14 @@ def build_details(weather, tasks):
         )
     else:
         text += " I could not reach the weather service."
+
+    if plan is not None:
+        if not plan["exercises"].strip():
+            text += " Today is a rest day."
+        elif workout_done:
+            text += " You have already finished today's workout."
+        else:
+            text += f" Today's workout is {plan['title']}."
 
     if tasks:
         today = now.date().isoformat()

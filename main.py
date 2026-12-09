@@ -2,6 +2,8 @@ import math
 import sys
 import threading
 import time
+from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 
 START = time.perf_counter()
@@ -16,26 +18,33 @@ print(time.strftime("%H:%M:%S"), "process started")
 from PySide6.QtCore import (
     QDateTime, QDir, QLockFile, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QMenu, QProgressBar, QPushButton, QStackedWidget,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 import db
 from briefing import INTROS, build_details, current_intro
+from shortcuts_panel import ShortcutsPanel
 from tasks_panel import TasksPanel
 from theme import (
     ACCENT, BUTTON_BG, BUTTON_HOVER, CLOCK_FACE, CLOCK_RIM, CLOCK_RING, CLOCK_TICK,
-    DISPLAY, MUTED, SANS, TEXT, TRACK, make_card, make_label, make_pill,
-    paint_background,
+    DISPLAY, INPUT_BORDER, MUTED, SANS, TEXT, TRACK, make_card, make_label,
+    make_pill, paint_background,
 )
 from voice import get_cached_speech, make_speech
 from weather import get_weather
+from workout_panel import WorkoutPanel
 
 # ---- settings ----
 GREET_ON_START = True          # speak the briefing when the app opens
+START_HIDDEN = False           # True = start only in the tray, without showing the window
 WEATHER_REFRESH_MINUTES = 30
+WORKOUT_REMINDER_HOUR = 18     # remind about an unfinished workout from 6 PM
+QUIET_START_HOUR = 22          # no automatic voice or reminders from 10 PM ...
+QUIET_END_HOUR = 7             # ... until 7 AM
 
 
 def retry(action, name, tries=3, delay=3):
@@ -48,6 +57,40 @@ def retry(action, name, tries=3, delay=3):
             if attempt < tries:
                 time.sleep(delay)
     return None
+
+
+def in_quiet_hours(hour):
+    # the quiet period crosses midnight (22 -> 7), so it is "late OR early"
+    return hour >= QUIET_START_HOUR or hour < QUIET_END_HOUR
+
+
+def make_app_icon():
+    """Draw the V.A.R.I.S. icon: a rounded accent square with a white V."""
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(ACCENT))
+    painter.drawRoundedRect(4, 4, 56, 56, 16, 16)
+    painter.setPen(QColor("white"))
+    painter.setFont(QFont(SANS, 28, QFont.Weight.Bold))
+    painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "V")
+    painter.end()
+    return QIcon(pixmap)
+
+
+def tab_style(active):
+    if active:
+        return (
+            f"QPushButton {{ color: white; background: {BUTTON_BG}; border: none;"
+            " border-radius: 14px; padding: 7px 18px; }"
+        )
+    return (
+        f"QPushButton {{ color: {MUTED}; background: transparent;"
+        f" border: 1px solid {INPUT_BORDER}; border-radius: 14px; padding: 7px 18px; }}"
+        f"QPushButton:hover {{ color: {TEXT}; }}"
+    )
 
 
 class Signals(QObject):
@@ -141,6 +184,11 @@ class VarisWindow(QWidget):
         self.briefing_busy = False
         self.queue = []            # audio files waiting to be played, in order
         self.is_playing = False
+        self.reminded_on = None    # the date a workout reminder was last given
+        self.really_quit = False
+        self.tray = None
+        self.tray_hint_shown = False
+        self.tray_available = QSystemTrayIcon.isSystemTrayAvailable()
         self.signals = Signals()
         self.signals.weather_ready.connect(self.on_weather)
         self.signals.speech_ready.connect(self.on_speech)
@@ -155,8 +203,10 @@ class VarisWindow(QWidget):
 
         self.analog = AnalogClock()
         self.tasks_panel = TasksPanel()
+        self.workout_panel = WorkoutPanel()
+        self.shortcuts_panel = ShortcutsPanel()
 
-        # ---- left: watch card with the digital time under it ----
+        # ---- left: watch card (with digital time) and quick access ----
         watch_card, watch_layout = make_card()
         watch_layout.setContentsMargins(24, 24, 24, 20)
         watch_layout.setSpacing(8)
@@ -164,6 +214,11 @@ class VarisWindow(QWidget):
         self.clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
         watch_layout.addWidget(self.analog, 1)
         watch_layout.addWidget(self.clock)
+
+        left = QVBoxLayout()
+        left.setSpacing(14)
+        left.addWidget(watch_card, 1)
+        left.addWidget(self.shortcuts_panel)
 
         # ---- right: header ----
         header = QHBoxLayout()
@@ -205,6 +260,22 @@ class VarisWindow(QWidget):
         cards_row.addWidget(weather_card, 1)
         cards_row.addWidget(progress_card, 1)
 
+        # tabs: Tasks | Workout
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.tasks_panel)
+        self.stack.addWidget(self.workout_panel)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(6)
+        self.tab_buttons = []
+        for index, name in enumerate(["Tasks", "Workout"]):
+            button = QPushButton(name)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(partial(self.show_tab, index))
+            tabs.addWidget(button)
+            self.tab_buttons.append(button)
+        tabs.addStretch()
+        self.show_tab(0)
+
         # brief button
         self.brief_button = QPushButton("Brief me")
         button_font = QFont(SANS, 10)
@@ -220,21 +291,26 @@ class VarisWindow(QWidget):
 
         right = QVBoxLayout()
         right.addLayout(header)
-        right.addSpacing(20)
+        right.addSpacing(18)
         right.addWidget(self.greeting)
         right.addWidget(self.date)
-        right.addSpacing(16)
-        right.addLayout(cards_row)
         right.addSpacing(14)
-        right.addWidget(self.tasks_panel, 1)
+        right.addLayout(cards_row)
+        right.addSpacing(12)
+        right.addLayout(tabs)
+        right.addSpacing(8)
+        right.addWidget(self.stack, 1)
         right.addSpacing(12)
         right.addWidget(self.brief_button)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(36, 28, 36, 28)
         layout.setSpacing(28)
-        layout.addWidget(watch_card, 4)
+        layout.addLayout(left, 4)
         layout.addLayout(right, 5)
+
+        if self.tray_available:
+            self.setup_tray()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_time)
@@ -246,11 +322,69 @@ class VarisWindow(QWidget):
         self.weather_timer.timeout.connect(self.refresh_weather)
         self.weather_timer.start(WEATHER_REFRESH_MINUTES * 60 * 1000)
 
+        # check once a minute whether a workout reminder is due
+        self.reminder_timer = QTimer(self)
+        self.reminder_timer.timeout.connect(self.check_reminders)
+        self.reminder_timer.start(60 * 1000)
+
         # start shortly after the window appears
-        if GREET_ON_START:
-            QTimer.singleShot(200, self.start_greeting)
-        else:
-            QTimer.singleShot(200, self.refresh_weather)
+        QTimer.singleShot(200, self.auto_greet if GREET_ON_START else self.refresh_weather)
+
+    # ---- tabs ----
+    def show_tab(self, index, _checked=False):
+        self.stack.setCurrentIndex(index)
+        for position, button in enumerate(self.tab_buttons):
+            button.setStyleSheet(tab_style(position == index))
+        if index == 1:
+            self.workout_panel.refresh()
+
+    # ---- system tray ----
+    def setup_tray(self):
+        icon = make_app_icon()
+        self.setWindowIcon(icon)
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("V.A.R.I.S.")
+
+        self.tray_menu = QMenu()
+        self.tray_menu.addAction("Show V.A.R.I.S.").triggered.connect(self.show_window)
+        self.tray_menu.addAction("Brief me").triggered.connect(self.start_greeting)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Quit").triggered.connect(self.quit_app)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self.on_tray_clicked)
+        self.tray.show()
+
+    def on_tray_clicked(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_window()
+
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        self.really_quit = True
+        if self.tray is not None:
+            self.tray.hide()
+        QApplication.quit()
+
+    def closeEvent(self, event):
+        # the X button hides the window to the tray; only "Quit" really exits
+        if self.really_quit or self.tray is None:
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        if not self.tray_hint_shown:
+            self.tray_hint_shown = True
+            self.tray.showMessage(
+                "V.A.R.I.S.",
+                "Still running in the tray. Right-click the icon to quit.",
+                QSystemTrayIcon.MessageIcon.Information,
+                4000,
+            )
 
     # ---- background: drawn once per window size, then just copied to the screen ----
     def resizeEvent(self, event):
@@ -305,6 +439,13 @@ class VarisWindow(QWidget):
             self.weather_sub.setText("Weather unavailable")
 
     # ---- the briefing: intro plays instantly, the rest is prepared in parallel ----
+    def auto_greet(self):
+        if in_quiet_hours(datetime.now().hour):
+            print("Quiet hours: no automatic greeting")
+            self.refresh_weather()
+            return
+        self.start_greeting()
+
     def start_greeting(self):
         if self.briefing_busy:
             return
@@ -324,8 +465,10 @@ class VarisWindow(QWidget):
                 weather = retry(get_weather, "Weather", tries=2, delay=2)
                 self.signals.weather_ready.emit(weather)
 
-                # 3) date, time, weather and tasks, spoken after the intro
-                details = build_details(weather, db.pending_tasks())
+                # 3) date, time, weather, workout and tasks, spoken after the intro
+                plan = db.get_day_plan(date.today().weekday())
+                workout_done = db.is_workout_done(db.today())
+                details = build_details(weather, db.pending_tasks(), plan, workout_done)
                 path = retry(lambda: make_speech(details), "Voice")
                 if path:
                     self.signals.speech_ready.emit(path)
@@ -338,6 +481,37 @@ class VarisWindow(QWidget):
                 self.briefing_busy = False
 
         threading.Thread(target=work, daemon=True).start()
+
+    def speak(self, text):
+        """Say any sentence (used for reminders)."""
+        def work():
+            path = retry(lambda: make_speech(text), "Voice")
+            if path:
+                self.signals.speech_ready.emit(path)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- workout reminder: once per day, from 6 PM, never in quiet hours ----
+    def check_reminders(self):
+        now = datetime.now()
+        today = now.date().isoformat()
+        if self.reminded_on == today or now.hour < WORKOUT_REMINDER_HOUR:
+            return
+        if in_quiet_hours(now.hour):
+            return
+
+        self.reminded_on = today
+        plan = db.get_day_plan(now.weekday())
+        if not plan["exercises"].strip() or db.is_workout_done(today):
+            return   # rest day, or already done: nothing to remind about
+
+        text = f"Reminder: today's workout is {plan['title']}. It is not marked as done yet."
+        print("Workout reminder:", text)
+        if self.tray is not None:
+            self.tray.showMessage(
+                "Workout reminder", text, QSystemTrayIcon.MessageIcon.Information, 8000
+            )
+        self.speak(text)
 
     # ---- playing audio one file after another ----
     def on_speech(self, path):
@@ -377,7 +551,12 @@ if not lock.tryLock(100):
     sys.exit(0)
 
 app = QApplication(sys.argv)
+# with a tray icon, hiding the window must not end the program
+app.setQuitOnLastWindowClosed(not QSystemTrayIcon.isSystemTrayAvailable())
 window = VarisWindow()
-window.show()
-print(f"{time.strftime('%H:%M:%S')} window shown after {time.perf_counter() - START:.1f}s")
+if START_HIDDEN and window.tray_available:
+    print("Started hidden in the tray")
+else:
+    window.show()
+    print(f"{time.strftime('%H:%M:%S')} window shown after {time.perf_counter() - START:.1f}s")
 sys.exit(app.exec())
