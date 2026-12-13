@@ -92,7 +92,7 @@ class WorkoutPanel(QFrame):
         super().__init__()
         self.setObjectName("card")
         self.setStyleSheet(CARD_STYLE)
-        self.setMinimumHeight(270)
+        self.setMinimumHeight(240)
         self.selected = date.today().weekday()   # 0 = Monday
 
         layout = QVBoxLayout(self)

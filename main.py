@@ -16,7 +16,7 @@ if sys.stdout is None:
 print(time.strftime("%H:%M:%S"), "process started")
 
 from PySide6.QtCore import (
-    QDateTime, QDir, QLockFile, QObject, QPointF, QRectF, Qt, QTimer, QUrl, Signal,
+    QDateTime, QDir, QLockFile, QObject, QPointF, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -41,6 +41,7 @@ from workout_panel import WorkoutPanel
 # ---- settings ----
 GREET_ON_START = True          # speak the briefing when the app opens
 START_HIDDEN = False           # True = start only in the tray, without showing the window
+STAY_ON_TOP = False            # True = the window floats above other windows
 WEATHER_REFRESH_MINUTES = 30
 WORKOUT_REMINDER_HOUR = 18     # remind about an unfinished workout from 6 PM
 QUIET_START_HOUR = 22          # no automatic voice or reminders from 10 PM ...
@@ -100,9 +101,11 @@ class Signals(QObject):
 
 
 class AnalogClock(QWidget):
+    """A small analog watch. Everything is drawn in a 400 x 400 space and scaled."""
+
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(300, 300)
+        self.setFixedSize(124, 124)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
         self.timer.start(1000)
@@ -112,7 +115,7 @@ class AnalogClock(QWidget):
         painter.rotate(angle)
         painter.setPen(QPen(QColor(color), width,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(0, 16, 0, -length)
+        painter.drawLine(QPointF(0, 18), QPointF(0, -length))
         painter.restore()
 
     def paintEvent(self, event):
@@ -122,55 +125,57 @@ class AnalogClock(QWidget):
         side = min(self.width(), self.height())
         painter.translate(self.width() / 2, self.height() / 2)
         painter.scale(side / 400, side / 400)
+        px = 400 / side   # the size of one screen pixel, in drawing units
 
-        # watch face
-        painter.setPen(QPen(QColor(*CLOCK_RIM), 2))
+        # watch face and rim
+        painter.setPen(QPen(QColor(*CLOCK_RIM), 1.5 * px))
         painter.setBrush(QColor(*CLOCK_FACE))
-        painter.drawEllipse(QPointF(0, 0), 180, 180)
+        painter.drawEllipse(QPointF(0, 0), 190, 190)
 
         # faint inner ring
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(*CLOCK_RING), 2))
-        painter.drawEllipse(QPointF(0, 0), 148, 148)
+        painter.setPen(QPen(QColor(*CLOCK_RING), 1 * px))
+        painter.drawEllipse(QPointF(0, 0), 150, 150)
 
         # 60 ticks: bold every 5th
         for i in range(60):
             painter.save()
             painter.rotate(i * 6)
             if i % 5 == 0:
-                painter.setPen(QPen(QColor(TEXT), 3))
-                painter.drawLine(0, -168, 0, -150)
+                painter.setPen(QPen(QColor(TEXT), 2 * px))
+                painter.drawLine(QPointF(0, -176), QPointF(0, -154))
             else:
-                painter.setPen(QPen(QColor(*CLOCK_TICK), 1))
-                painter.drawLine(0, -168, 0, -162)
+                painter.setPen(QPen(QColor(*CLOCK_TICK), 1 * px))
+                painter.drawLine(QPointF(0, -176), QPointF(0, -168))
             painter.restore()
 
-        # numbers 1 to 12
-        painter.setFont(QFont(SANS, 15))
-        painter.setPen(QColor(MUTED))
-        for n in range(1, 13):
-            angle = math.radians(n * 30)
-            x = 126 * math.sin(angle)
-            y = -126 * math.cos(angle)
-            painter.drawText(
-                QRectF(x - 20, y - 14, 40, 28),
-                Qt.AlignmentFlag.AlignCenter,
-                str(n),
-            )
+        # numbers only when the watch is big enough to read them
+        if side >= 220:
+            painter.setFont(QFont(SANS, 15))
+            painter.setPen(QColor(MUTED))
+            for n in range(1, 13):
+                angle = math.radians(n * 30)
+                x = 126 * math.sin(angle)
+                y = -126 * math.cos(angle)
+                painter.drawText(
+                    QPointF(x - 10, y + 7), str(n)
+                )
 
-        # hands
+        # hands (widths are in real pixels, so they stay visible on a small watch)
         t = QDateTime.currentDateTime().time()
         hour_angle = ((t.hour() % 12) + t.minute() / 60) * 30
         minute_angle = (t.minute() + t.second() / 60) * 6
         second_angle = t.second() * 6
-        self.draw_hand(painter, hour_angle, 80, 6, TEXT)
-        self.draw_hand(painter, minute_angle, 104, 3, TEXT)
-        self.draw_hand(painter, second_angle, 142, 1.5, ACCENT)
+        self.draw_hand(painter, hour_angle, 92, 3.2 * px, TEXT)
+        self.draw_hand(painter, minute_angle, 132, 2.2 * px, TEXT)
+        self.draw_hand(painter, second_angle, 152, 1.1 * px, ACCENT)
 
-        # centre dot
+        # centre cap
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(ACCENT))
-        painter.drawEllipse(QPointF(0, 0), 5, 5)
+        painter.drawEllipse(QPointF(0, 0), 4.5 * px, 4.5 * px)
+        painter.setBrush(QColor(*CLOCK_FACE))
+        painter.drawEllipse(QPointF(0, 0), 1.8 * px, 1.8 * px)
 
 
 class VarisWindow(QWidget):
@@ -178,7 +183,11 @@ class VarisWindow(QWidget):
         super().__init__()
         self.background = None     # the pre-drawn background picture (see resizeEvent)
         self.setWindowTitle("V.A.R.I.S.")
-        self.resize(1120, 740)
+        self.resize(470, 660)
+        self.setMinimumSize(440, 620)
+        if STAY_ON_TOP:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.place_window()
 
         self.weather = None
         self.briefing_busy = False
@@ -206,68 +215,58 @@ class VarisWindow(QWidget):
         self.workout_panel = WorkoutPanel()
         self.shortcuts_panel = ShortcutsPanel()
 
-        # ---- left: watch card (with digital time) and quick access ----
-        watch_card, watch_layout = make_card()
-        watch_layout.setContentsMargins(24, 24, 24, 20)
-        watch_layout.setSpacing(8)
-        self.clock = make_label("", 24, TEXT, family=DISPLAY)
-        self.clock.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        watch_layout.addWidget(self.analog, 1)
-        watch_layout.addWidget(self.clock)
-
-        left = QVBoxLayout()
-        left.setSpacing(14)
-        left.addWidget(watch_card, 1)
-        left.addWidget(self.shortcuts_panel)
-
-        # ---- right: header ----
+        # ---- header ----
         header = QHBoxLayout()
         header.addWidget(make_label("V.A.R.I.S.", 12, TEXT, spacing=5, bold=True))
         header.addStretch()
         header.addWidget(make_pill(f"<span style='color:{ACCENT}'>●</span>&nbsp; Online"))
 
-        self.greeting = make_label("", 30, TEXT, family=DISPLAY)
-        self.date = make_label("", 13, MUTED)
+        # ---- hero card: small watch + greeting, date, time, weather, day progress ----
+        hero, hero_layout = make_card()
+        hero_layout.setContentsMargins(18, 16, 18, 16)
 
-        # weather card
-        weather_card, weather_layout = make_card()
-        self.weather_title = make_label("WEATHER", 8, MUTED, spacing=2)
-        self.weather_main = make_label("--", 26, TEXT, family=DISPLAY)
-        self.weather_sub = make_label("Loading...", 10, MUTED)
-        weather_layout.addWidget(self.weather_title)
-        weather_layout.addWidget(self.weather_main)
-        weather_layout.addWidget(self.weather_sub)
-
-        # day progress card
-        progress_card, progress_layout = make_card()
-        self.progress_label = make_label("TODAY", 8, MUTED, spacing=2)
-        self.progress_value = make_label("0%", 26, TEXT, family=DISPLAY)
+        self.greeting = make_label("", 22, TEXT, family=DISPLAY)
+        self.date = make_label("", 10, MUTED)
+        self.clock = make_label("", 18, TEXT, family="Segoe UI Light")
+        self.weather_line = make_label("Loading weather...", 10, MUTED)
+        self.progress_label = make_label("", 8, MUTED, spacing=2)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(6)
+        self.progress.setFixedHeight(4)
         self.progress.setStyleSheet(
-            f"QProgressBar {{ background: {TRACK}; border: none; border-radius: 3px; }}"
-            f"QProgressBar::chunk {{ background: {BUTTON_BG}; border-radius: 3px; }}"
+            f"QProgressBar {{ background: {TRACK}; border: none; border-radius: 2px; }}"
+            f"QProgressBar::chunk {{ background: {BUTTON_BG}; border-radius: 2px; }}"
         )
-        progress_layout.addWidget(self.progress_label)
-        progress_layout.addWidget(self.progress_value)
-        progress_layout.addSpacing(4)
-        progress_layout.addWidget(self.progress)
 
-        cards_row = QHBoxLayout()
-        cards_row.setSpacing(14)
-        cards_row.addWidget(weather_card, 1)
-        cards_row.addWidget(progress_card, 1)
+        text_column = QVBoxLayout()
+        text_column.setSpacing(2)
+        text_column.addStretch()
+        text_column.addWidget(self.greeting)
+        text_column.addWidget(self.date)
+        text_column.addSpacing(6)
+        text_column.addWidget(self.clock)
+        text_column.addWidget(self.weather_line)
+        text_column.addSpacing(8)
+        text_column.addWidget(self.progress_label)
+        text_column.addWidget(self.progress)
+        text_column.addStretch()
 
-        # tabs: Tasks | Workout
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(18)
+        hero_row.addWidget(self.analog, 0, Qt.AlignmentFlag.AlignVCenter)
+        hero_row.addLayout(text_column, 1)
+        hero_layout.addLayout(hero_row)
+
+        # ---- tabs: Tasks | Workout | Links ----
         self.stack = QStackedWidget()
         self.stack.addWidget(self.tasks_panel)
         self.stack.addWidget(self.workout_panel)
+        self.stack.addWidget(self.shortcuts_panel)
         tabs = QHBoxLayout()
         tabs.setSpacing(6)
         self.tab_buttons = []
-        for index, name in enumerate(["Tasks", "Workout"]):
+        for index, name in enumerate(["Tasks", "Workout", "Links"]):
             button = QPushButton(name)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(partial(self.show_tab, index))
@@ -276,7 +275,7 @@ class VarisWindow(QWidget):
         tabs.addStretch()
         self.show_tab(0)
 
-        # brief button
+        # ---- brief button ----
         self.brief_button = QPushButton("Brief me")
         button_font = QFont(SANS, 10)
         button_font.setBold(True)
@@ -284,30 +283,23 @@ class VarisWindow(QWidget):
         self.brief_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.brief_button.setStyleSheet(
             f"QPushButton {{ color: white; background: {BUTTON_BG}; border: none;"
-            " border-radius: 12px; padding: 13px; }"
+            " border-radius: 12px; padding: 12px; }"
             f"QPushButton:hover {{ background: {BUTTON_HOVER}; }}"
         )
         self.brief_button.clicked.connect(self.start_greeting)
 
-        right = QVBoxLayout()
-        right.addLayout(header)
-        right.addSpacing(18)
-        right.addWidget(self.greeting)
-        right.addWidget(self.date)
-        right.addSpacing(14)
-        right.addLayout(cards_row)
-        right.addSpacing(12)
-        right.addLayout(tabs)
-        right.addSpacing(8)
-        right.addWidget(self.stack, 1)
-        right.addSpacing(12)
-        right.addWidget(self.brief_button)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(36, 28, 36, 28)
-        layout.setSpacing(28)
-        layout.addLayout(left, 4)
-        layout.addLayout(right, 5)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 18)
+        layout.setSpacing(0)
+        layout.addLayout(header)
+        layout.addSpacing(12)
+        layout.addWidget(hero)
+        layout.addSpacing(12)
+        layout.addLayout(tabs)
+        layout.addSpacing(8)
+        layout.addWidget(self.stack, 1)
+        layout.addSpacing(12)
+        layout.addWidget(self.brief_button)
 
         if self.tray_available:
             self.setup_tray()
@@ -329,6 +321,11 @@ class VarisWindow(QWidget):
 
         # start shortly after the window appears
         QTimer.singleShot(200, self.auto_greet if GREET_ON_START else self.refresh_weather)
+
+    # ---- window position: top-right corner of the screen, like a pop-up widget ----
+    def place_window(self):
+        area = QApplication.primaryScreen().availableGeometry()
+        self.move(area.right() - self.width() - 24, area.top() + 24)
 
     # ---- tabs ----
     def show_tab(self, index, _checked=False):
@@ -417,7 +414,7 @@ class VarisWindow(QWidget):
         seconds_today = t.hour() * 3600 + t.minute() * 60 + t.second()
         percent = int(seconds_today / 86400 * 100)
         self.progress.setValue(percent)
-        self.progress_value.setText(f"{percent}%")
+        self.progress_label.setText(f"DAY  {percent}%")
 
     # ---- weather ----
     def refresh_weather(self):
@@ -430,13 +427,13 @@ class VarisWindow(QWidget):
     def on_weather(self, data):
         if data:
             self.weather = data
-            self.weather_title.setText(f"WEATHER  ·  {data['city'].upper()}")
-            self.weather_main.setText(f"{data['temp']}°C")
-            self.weather_sub.setText(
-                f"{data['condition'].capitalize()}  ·  H {data['high']}°  L {data['low']}°"
+            self.weather_line.setText(
+                f"{data['temp']}°C  ·  {data['condition'].capitalize()}"
+                f"  ·  H {data['high']}° L {data['low']}°"
             )
+            self.weather_line.setToolTip(data["city"])
         elif self.weather is None:
-            self.weather_sub.setText("Weather unavailable")
+            self.weather_line.setText("Weather unavailable")
 
     # ---- the briefing: intro plays instantly, the rest is prepared in parallel ----
     def auto_greet(self):

@@ -46,3 +46,4 @@ class ShortcutsPanel(QFrame):
             grid.addWidget(button, index // COLUMNS, index % COLUMNS)
 
         layout.addLayout(grid)
+        layout.addStretch()

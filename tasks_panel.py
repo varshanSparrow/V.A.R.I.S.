@@ -76,7 +76,7 @@ class TasksPanel(QFrame):
             "QScrollArea { background: transparent; border: none; }"
             "QScrollArea > QWidget > QWidget { background: transparent; }"
             "QScrollBar:vertical { background: transparent; width: 6px; }"
-            "QScrollBar::handle:vertical { background: rgba(0, 0, 0, 40);"
+            "QScrollBar::handle:vertical { background: rgba(150, 150, 150, 80);"
             " border-radius: 3px; min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
